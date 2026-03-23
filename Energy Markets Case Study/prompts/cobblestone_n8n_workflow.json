@@ -1,0 +1,237 @@
+{
+  "name": "Cobblestone Energy — CSS Trading Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * 1-5"
+            }
+          ]
+        }
+      },
+      "name": "Daily Trigger 07:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [100, 300],
+      "id": "node-1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Market Scanner ────────────────────────────────────────────────────────────\n// In production: replace hardcoded values with live API calls\n// e.g. ICE Endex, Refinitiv Eikon, or a broker data feed.\n// Here we use the last known values from our 2021 dataset\n// so the workflow runs end-to-end for demonstration.\n\nconst today = new Date().toISOString().split('T')[0];\n\n// --- Simulated live market data (replace with API fetch in production) ---\nconst ttf_cal = 19.2;      // TTF Cal front-year forward €/MWh\nconst pwr_cal = 56.8;      // German Power Cal front-year forward €/MWh\nconst eua     = 34.1;      // EUA spot €/tonne\n\n// --- Clean Spark Spread calculation ---\n// Assumes 50% efficiency CCGT, 0.40 t CO2/MWh heat rate\nconst efficiency  = 0.50;\nconst carbon_rate = 0.40;  // tCO2 per MWh of gas input\n\nconst gas_cost_per_mwh_power = ttf_cal / efficiency;\nconst carbon_cost            = eua * carbon_rate;\nconst fwd_css                = pwr_cal - gas_cost_per_mwh_power - carbon_cost;\n\n// --- Signal logic ---\nlet signal = 'HOLD';\nif (fwd_css < -6)      signal = 'STRONG_ENTRY';\nelse if (fwd_css < -3) signal = 'ADD';\nelse if (fwd_css < 0)  signal = 'ENTRY';\nelse if (fwd_css > 2)  signal = 'EXIT';\n\nconst stop_level       = -8.0;\nconst distance_to_stop = fwd_css - stop_level;\n\nreturn [{\n  json: {\n    date:             today,\n    ttf_cal:          ttf_cal,\n    pwr_cal:          pwr_cal,\n    eua:              eua,\n    fwd_css:          parseFloat(fwd_css.toFixed(2)),\n    signal:           signal,\n    stop_level:       stop_level,\n    distance_to_stop: parseFloat(distance_to_stop.toFixed(2)),\n    requires_action:  signal !== 'HOLD'\n  }\n}];"
+      },
+      "name": "Market Scanner",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [340, 300],
+      "id": "node-2"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.requires_action}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Signal Active?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [580, 300],
+      "id": "node-3"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "YOUR_ANTHROPIC_API_KEY"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": []
+        },
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-opus-4-5\",\n  \"max_tokens\": 400,\n  \"system\": \"You are a European energy markets analyst specialising in gas, power and carbon. You receive daily market data and classify whether a forward Clean Spark Spread (CSS) signal is structural or noise. Be concise. Respond only in valid JSON with keys: classification, confidence_pct, reasoning, recommended_action.\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Date: {{ $json.date }}\\nTTF Cal forward: €{{ $json.ttf_cal }}/MWh\\nPower Cal forward: €{{ $json.pwr_cal }}/MWh\\nEUA spot: €{{ $json.eua }}/tonne\\nForward CSS: {{ $json.fwd_css }} €/MWh\\nSignal: {{ $json.signal }}\\nDistance to stop (–€8): {{ $json.distance_to_stop }} €/MWh\\n\\nContext: European gas storage is tracking below the 5-year seasonal average. Gazprom has not booked incremental pipeline capacity. The forward CSS has turned negative, meaning Cal front-year gas generation is priced as loss-making.\\n\\nClassify this signal: is the CSS compression structural (supply-driven repricing lag between gas and power forwards) or noise (temporary basis move, seasonal, or liquidity-driven)? State your confidence and recommended action in one sentence.\"\n    }\n  ]\n}"
+      },
+      "name": "Signal Classifier (Claude)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [820, 200],
+      "id": "node-4"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude's JSON response from the Signal Classifier\nconst raw = $input.item.json.content[0].text;\n\nlet parsed;\ntry {\n  parsed = JSON.parse(raw);\n} catch(e) {\n  // Fallback if Claude wraps in markdown code fences\n  const clean = raw.replace(/```json|```/g, '').trim();\n  parsed = JSON.parse(clean);\n}\n\n// Merge classifier output with scanner data\nconst scanner = $input.item.json;\n\nreturn [{\n  json: {\n    date:               scanner.date,\n    fwd_css:            scanner.fwd_css,\n    signal:             scanner.signal,\n    distance_to_stop:   scanner.distance_to_stop,\n    ttf_cal:            scanner.ttf_cal,\n    pwr_cal:            scanner.pwr_cal,\n    eua:                scanner.eua,\n    classification:     parsed.classification,\n    confidence_pct:     parsed.confidence_pct,\n    reasoning:          parsed.reasoning,\n    recommended_action: parsed.recommended_action\n  }\n}];"
+      },
+      "name": "Parse Classifier Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1060, 200],
+      "id": "node-5"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "YOUR_ANTHROPIC_API_KEY"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": []
+        },
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-opus-4-5\",\n  \"max_tokens\": 500,\n  \"system\": \"You are a senior energy trader writing internal trade briefs. You write in clear, direct prose. No bullet points. Maximum 4 sentences. Include: the trade, entry rationale, stop level, and first invalidation criterion.\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Generate a trade brief for the following signal.\\n\\nDate: {{ $json.date }}\\nTrade: Long Cal front-year German Power / Short Cal front-year TTF Gas\\nEntry prices: Power €{{ $json.pwr_cal }}/MWh | TTF €{{ $json.ttf_cal }}/MWh\\nForward CSS at entry: {{ $json.fwd_css }} €/MWh\\nSignal classification: {{ $json.classification }} ({{ $json.confidence_pct }}% confidence)\\nAnalyst reasoning: {{ $json.reasoning }}\\nStop level: fwd CSS < –€8/MWh\\nPrimary exit catalyst: Gazprom incremental capacity booking or credible supply commitment\\n\\nWrite the trade brief now.\"\n    }\n  ]\n}"
+      },
+      "name": "Trade Brief Generator (Claude)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1300, 200],
+      "id": "node-6"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the trade brief and assemble the final report\nconst brief_raw = $input.item.json.content[0].text;\nconst data      = $input.item.json;\n\n// Build the final structured report\nconst report = {\n  date:               data.date,\n  signal:             data.signal,\n  fwd_css:            data.fwd_css,\n  distance_to_stop:   data.distance_to_stop,\n  classification:     data.classification,\n  confidence_pct:     data.confidence_pct,\n  recommended_action: data.recommended_action,\n  trade_brief:        brief_raw.trim(),\n  alert_subject:      `[${data.signal}] Fwd CSS ${data.fwd_css} €/MWh — ${data.date}`,\n  alert_body:         `SIGNAL: ${data.signal}\\nDate: ${data.date}\\n\\nMARKET DATA\\nTTF Cal: €${data.ttf_cal}/MWh\\nPower Cal: €${data.pwr_cal}/MWh\\nEUA: €${data.eua}/t\\nFwd CSS: ${data.fwd_css} €/MWh\\nDistance to stop: ${data.distance_to_stop} €/MWh\\n\\nCLASSIFICATION: ${data.classification} (${data.confidence_pct}% confidence)\\n\\nTRADE BRIEF\\n${brief_raw.trim()}`\n};\n\nreturn [{ json: report }];"
+      },
+      "name": "Assemble Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 200],
+      "id": "node-7"
+    },
+    {
+      "parameters": {
+        "fromEmail": "workflow@cobblestone.com",
+        "toEmail": "alvaritofj@gmail.com",
+        "subject": "={{ $json.alert_subject }}",
+        "text": "={{ $json.alert_body }}"
+      },
+      "name": "Send Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [1780, 200],
+      "id": "node-8"
+    }
+  ],
+  "connections": {
+    "Daily Trigger 07:00": {
+      "main": [
+        [
+          {
+            "node": "Market Scanner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Market Scanner": {
+      "main": [
+        [
+          {
+            "node": "Signal Active?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signal Active?": {
+      "main": [
+        [
+          {
+            "node": "Signal Classifier (Claude)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Signal Classifier (Claude)": {
+      "main": [
+        [
+          {
+            "node": "Parse Classifier Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Classifier Output": {
+      "main": [
+        [
+          {
+            "node": "Trade Brief Generator (Claude)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trade Brief Generator (Claude)": {
+      "main": [
+        [
+          {
+            "node": "Assemble Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble Report": {
+      "main": [
+        [
+          {
+            "node": "Send Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
